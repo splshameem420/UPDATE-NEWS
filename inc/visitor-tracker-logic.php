@@ -1,101 +1,137 @@
 <?php
 /**
- * Visitor Tracker & Geolocation Logic (AJAX ভার্সন)
+ * Visitor Tracker & Geolocation Logic (ডেটা আনার ইঞ্জিন)
  * File: inc/visitor-tracker-logic.php
+ *
+ * এই ফাইল: IP বের করা, Geo API কল, লোকাল VPN ডাটাবেজ, হেডারের AJAX।
+ * VPN ধরার স্কোর ও ব্লক করার কাজ: inc/visitor-gate.php
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-// ---------- ১. কাস্টম VPN ডাটাবেজ টেবিল তৈরি (অটোমেটিক) ----------
-if ( ! function_exists( 'bd_news_init_vpn_db_table' ) ) {
-    function bd_news_init_vpn_db_table() {
+// ---------- ১. IP ক্যাশ টেবিল (অটোমেটিক তৈরি) ----------
+// ক্লিন IP ৭ দিন, VPN IP ৩০ দিন ডাটাবেজে থাকে। এর মধ্যে আবার এলে API কল লাগে না।
+// গোপনীয়তার জন্য আসল IP রাখা হয় না, শুধু salt-যুক্ত হ্যাশ রাখা হয়।
+if ( ! function_exists( 'bd_news_init_ip_cache_table' ) ) {
+    function bd_news_init_ip_cache_table() {
         global $wpdb;
-        $table_name = $wpdb->prefix . 'bdnews_vpn_list';
+        $table_name = $wpdb->prefix . 'bdnews_ip_cache';
 
-        if ( get_option( 'bdnews_vpn_db_version' ) !== '1.1' ) {
+        if ( get_option( 'bdnews_ip_cache_db_version' ) !== '1.0' ) {
             $charset_collate = $wpdb->get_charset_collate();
             $sql = "CREATE TABLE $table_name (
-                id bigint(20) NOT NULL AUTO_INCREMENT,
-                ip varchar(45) NOT NULL,
-                ip_hash varchar(32) NOT NULL,
-                country varchar(100) DEFAULT 'Unknown',
-                isp varchar(150) DEFAULT 'Unknown',
-                detected_at datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                PRIMARY KEY  (id),
-                UNIQUE KEY ip_hash (ip_hash)
+                ip_hash char(64) NOT NULL,
+                country varchar(100) NOT NULL DEFAULT 'Unknown',
+                region varchar(100) NOT NULL DEFAULT 'Unknown',
+                city varchar(100) NOT NULL DEFAULT 'Unknown',
+                isp varchar(150) NOT NULL DEFAULT 'Unknown',
+                server varchar(150) NOT NULL DEFAULT 'Unknown',
+                timezone varchar(64) NOT NULL DEFAULT 'Asia/Dhaka',
+                is_vpn tinyint(1) NOT NULL DEFAULT 0,
+                reasons text NULL,
+                checked_at datetime NOT NULL,
+                expires_at datetime NOT NULL,
+                PRIMARY KEY  (ip_hash),
+                KEY expires_at (expires_at)
             ) $charset_collate;";
 
             require_once( constant( 'ABSPATH' ) . 'wp-admin/includes/upgrade.php' );
             dbDelta( $sql );
-            update_option( 'bdnews_vpn_db_version', '1.1' );
+            update_option( 'bdnews_ip_cache_db_version', '1.0' );
         }
     }
 }
-bd_news_init_vpn_db_table();
+bd_news_init_ip_cache_table();
 
-// ---------- ২. পুরনো VPN রেকর্ড প্রতিদিন মুছে ফেলা (৯০ দিনের বেশি পুরনো) ----------
-if ( ! function_exists( 'bd_news_vpn_cleanup' ) ) {
-    function bd_news_vpn_cleanup() {
+// ---------- ২. মেয়াদ শেষ রেকর্ড প্রতিদিন মোছা ----------
+if ( ! function_exists( 'bd_news_ip_cache_cleanup' ) ) {
+    function bd_news_ip_cache_cleanup() {
         global $wpdb;
-        $table_name = $wpdb->prefix . 'bdnews_vpn_list';
-        $wpdb->query( "DELETE FROM $table_name WHERE detected_at < DATE_SUB(NOW(), INTERVAL 90 DAY)" );
+        $table_name = $wpdb->prefix . 'bdnews_ip_cache';
+        $wpdb->query( $wpdb->prepare( "DELETE FROM $table_name WHERE expires_at < %s LIMIT 5000", gmdate( 'Y-m-d H:i:s' ) ) );
     }
 }
-add_action( 'bdnews_vpn_cleanup_event', 'bd_news_vpn_cleanup' );
+add_action( 'bdnews_vpn_cleanup_event', 'bd_news_ip_cache_cleanup' );
 if ( ! wp_next_scheduled( 'bdnews_vpn_cleanup_event' ) ) {
     wp_schedule_event( time() + HOUR_IN_SECONDS, 'daily', 'bdnews_vpn_cleanup_event' );
 }
 
-// ---------- ৩. VPN IP সেভ করার ফাংশন ----------
-if ( ! function_exists( 'bd_news_save_vpn_ip' ) ) {
-    function bd_news_save_vpn_ip( $ip, $geo_data ) {
-        if ( empty( $geo_data['is_vpn'] ) ) {
-            return; // VPN না হলে সেভ করবে না
+// ---------- ৩. IP হ্যাশ ও ডাটাবেজে সেভ ----------
+if ( ! function_exists( 'bd_news_ip_hash' ) ) {
+    function bd_news_ip_hash( $ip ) {
+        return hash_hmac( 'sha256', $ip, wp_salt( 'auth' ) );
+    }
+}
+
+if ( ! function_exists( 'bd_news_ip_cache_set' ) ) {
+    function bd_news_ip_cache_set( $ip, array $geo ) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'bdnews_ip_cache';
+        $is_vpn     = ! empty( $geo['is_vpn'] );
+
+        if ( ! empty( $geo['partial'] ) ) {
+            // দ্বিতীয় API চেক হয়নি, তাই ফলাফল অসম্পূর্ণ: মাত্র ১ ঘণ্টা রাখা হয়
+            $ttl = HOUR_IN_SECONDS;
+        } elseif ( $is_vpn ) {
+            $ttl = (int) apply_filters( 'bd_news_vpn_ip_ttl', 30 * DAY_IN_SECONDS );
+        } else {
+            $ttl = (int) apply_filters( 'bd_news_clean_ip_ttl', 7 * DAY_IN_SECONDS );
         }
 
-        global $wpdb;
-        $table_name = $wpdb->prefix . 'bdnews_vpn_list';
-
+        $now = time();
         $wpdb->replace(
             $table_name,
             array(
-                'ip'          => $ip,
-                'ip_hash'     => md5( $ip ),
-                'country'     => $geo_data['country'] ?? 'Unknown',
-                'isp'         => $geo_data['isp'] ?? 'Unknown',
-                'detected_at' => current_time( 'mysql' ),
+                'ip_hash'    => bd_news_ip_hash( $ip ),
+                'country'    => (string) ( $geo['country'] ?? 'Unknown' ),
+                'region'     => (string) ( $geo['region'] ?? 'Unknown' ),
+                'city'       => (string) ( $geo['city'] ?? 'Unknown' ),
+                'isp'        => (string) ( $geo['isp'] ?? 'Unknown' ),
+                'server'     => (string) ( $geo['server'] ?? 'Unknown' ),
+                'timezone'   => (string) ( $geo['timezone'] ?? 'Asia/Dhaka' ),
+                'is_vpn'     => $is_vpn ? 1 : 0,
+                'reasons'    => wp_json_encode( array_values( (array) ( $geo['vpn_reasons'] ?? array() ) ) ),
+                'checked_at' => gmdate( 'Y-m-d H:i:s', $now ),
+                'expires_at' => gmdate( 'Y-m-d H:i:s', $now + $ttl ),
             ),
-            array( '%s', '%s', '%s', '%s', '%s' )
+            array( '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s' )
         );
     }
 }
 
-// ---------- ৪. লোকাল VPN ডাটাবেজে IP আছে কিনা চেক ----------
-if ( ! function_exists( 'bd_news_check_local_vpn_db' ) ) {
-    function bd_news_check_local_vpn_db( $ip ) {
+// ---------- ৪. ডাটাবেজে (মেয়াদ থাকা) IP আছে কিনা ----------
+if ( ! function_exists( 'bd_news_ip_cache_get' ) ) {
+    function bd_news_ip_cache_get( $ip ) {
         global $wpdb;
-        $table_name = $wpdb->prefix . 'bdnews_vpn_list';
+        $table_name = $wpdb->prefix . 'bdnews_ip_cache';
 
         $row = $wpdb->get_row(
-            $wpdb->prepare( "SELECT * FROM $table_name WHERE ip_hash = %s LIMIT 1", md5( $ip ) ),
+            $wpdb->prepare(
+                "SELECT * FROM $table_name WHERE ip_hash = %s AND expires_at > %s LIMIT 1",
+                bd_news_ip_hash( $ip ),
+                gmdate( 'Y-m-d H:i:s' )
+            ),
             ARRAY_A
         );
 
-        if ( $row ) {
-            return array(
-                'country'  => $row['country'],
-                'city'     => 'Unknown',
-                'region'   => 'Unknown',
-                'isp'      => $row['isp'],
-                'server'   => 'Local VPN DB',
-                'timezone' => 'Asia/Dhaka',
-                'is_vpn'   => true,
-            );
+        if ( ! $row ) {
+            return null;
         }
 
-        return null;
+        $reasons = json_decode( (string) $row['reasons'], true );
+
+        return array(
+            'country'     => $row['country'],
+            'region'      => $row['region'],
+            'city'        => $row['city'],
+            'isp'         => $row['isp'],
+            'server'      => $row['server'],
+            'timezone'    => $row['timezone'],
+            'is_vpn'      => (bool) $row['is_vpn'],
+            'vpn_reasons' => is_array( $reasons ) ? $reasons : array(),
+        );
     }
 }
 
@@ -121,7 +157,7 @@ if ( ! function_exists( 'bd_news_get_visitor_ip' ) ) {
     function bd_news_get_visitor_ip() {
         $ip = isset( $_SERVER['REMOTE_ADDR'] ) ? trim( $_SERVER['REMOTE_ADDR'] ) : '';
 
-        // Cloudflare-এর পেছনে থাকলে (wp-config.php তে define করতে হবে)
+        // Cloudflare-এর পেছনে থাকলে wp-config.php তে define( 'BDNEWS_BEHIND_CLOUDFLARE', true );
         if ( defined( 'BDNEWS_BEHIND_CLOUDFLARE' ) && BDNEWS_BEHIND_CLOUDFLARE && ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
             $ip = trim( $_SERVER['HTTP_CF_CONNECTING_IP'] );
         }
@@ -135,12 +171,12 @@ if ( ! function_exists( 'bd_news_get_visitor_ip' ) ) {
             return $ip;
         }
 
-        // Local development: নিজের public IP ব্যবহার করা হয়
+        // লোকাল ডেভেলপমেন্ট: নিজের পাবলিক IP ব্যবহার করা হয়
         $is_loopback  = in_array( $ip, array( '127.0.0.1', '::1' ), true );
         $is_local_env = function_exists( 'wp_get_environment_type' ) && 'local' === wp_get_environment_type();
 
         if ( ! $is_loopback && ! $is_local_env ) {
-            return ''; // প্রক্সির পেছনের private IP, লুকআপ অর্থহীন
+            return '';
         }
 
         $public_ip = get_transient( 'bdnews_local_public_ip' );
@@ -177,7 +213,7 @@ if ( ! function_exists( 'bd_news_geo_timezone' ) ) {
 // ---------- ৮. Geo ডাটা আনা (সফল হলে array, ব্যর্থ হলে null) ----------
 if ( ! function_exists( 'bd_news_fetch_geo' ) ) {
     function bd_news_fetch_geo( $ip ) {
-        // STEP 1: ip-api.com (ফ্রি প্ল্যানে শুধু HTTP, এবং শুধু নন-কমার্শিয়াল ব্যবহার)
+        // STEP 1: ip-api.com (ফ্রি প্ল্যানে শুধু HTTP ও শুধু নন-কমার্শিয়াল ব্যবহার)
         if ( bd_news_geo_budget_ok() ) {
             $res1 = wp_remote_get(
                 'http://ip-api.com/json/' . $ip . '?fields=status,country,countryCode,regionName,city,isp,org,as,timezone,proxy,hosting',
@@ -205,7 +241,6 @@ if ( ! function_exists( 'bd_news_fetch_geo' ) ) {
             if ( ! is_wp_error( $res2 ) && 200 === wp_remote_retrieve_response_code( $res2 ) ) {
                 $d = json_decode( wp_remote_retrieve_body( $res2 ), true );
                 if ( is_array( $d ) && ! empty( $d['success'] ) ) {
-                    // ipwho.is ASN শুধু সংখ্যা দেয়, তাই "AS" প্রিফিক্স যোগ করা হলো
                     $asn    = $d['connection']['asn'] ?? '';
                     $server = '' !== (string) $asn ? 'AS' . $asn . ' ' . ( $d['connection']['org'] ?? '' ) : ( $d['connection']['org'] ?? '' );
 
@@ -226,10 +261,10 @@ if ( ! function_exists( 'bd_news_fetch_geo' ) ) {
     }
 }
 
-// ---------- ৯. AJAX হ্যান্ডলার: ভিজিটরের নিজের তথ্য ফেরত দেয় ----------
+// ---------- ৯. AJAX: হেডারের জন্য ভিজিটরের নিজের তথ্য ----------
+// লুকআপ ও VPN স্কোর bd_news_lookup_visitor() (visitor-gate.php) করে, ফলে গেট আর হেডার একই ফলাফল পায়।
 if ( ! function_exists( 'bd_news_ajax_visitor_info' ) ) {
     function bd_news_ajax_visitor_info() {
-        // এই রেসপন্স কখনোই ক্যাশ হবে না
         nocache_headers();
 
         $info = array(
@@ -257,37 +292,15 @@ if ( ! function_exists( 'bd_news_ajax_visitor_info' ) ) {
             }
         }
 
-        $transient_key = 'bdnews_geo_v2_' . md5( $ip );
-        $cached_geo    = get_transient( $transient_key );
+        $geo = function_exists( 'bd_news_lookup_visitor' ) ? bd_news_lookup_visitor( $ip ) : null;
 
-        if ( false === $cached_geo ) {
-            $fetched = bd_news_fetch_geo( $ip );
-            if ( $fetched ) {
-                $cached_geo = $fetched;
-                set_transient( $transient_key, $cached_geo, 12 * HOUR_IN_SECONDS );
-                if ( ! empty( $fetched['is_vpn'] ) ) {
-                    bd_news_save_vpn_ip( $ip, $fetched );
-                }
-            } else {
-                $local = bd_news_check_local_vpn_db( $ip );
-                if ( $local ) {
-                    $cached_geo = $local;
-                    set_transient( $transient_key, $cached_geo, 12 * HOUR_IN_SECONDS );
-                } else {
-                    // ব্যর্থ হলে নকল ডাটা নয়; ৫ মিনিট পর আবার চেষ্টা হবে
-                    $cached_geo = array( 'failed' => true );
-                    set_transient( $transient_key, $cached_geo, 5 * MINUTE_IN_SECONDS );
-                }
-            }
-        }
-
-        if ( is_array( $cached_geo ) && empty( $cached_geo['failed'] ) ) {
+        if ( is_array( $geo ) ) {
             foreach ( array( 'country', 'city', 'region', 'isp', 'server', 'timezone' ) as $key ) {
-                if ( isset( $cached_geo[ $key ] ) ) {
-                    $info[ $key ] = (string) $cached_geo[ $key ];
+                if ( isset( $geo[ $key ] ) ) {
+                    $info[ $key ] = (string) $geo[ $key ];
                 }
             }
-            $info['is_vpn'] = ! empty( $cached_geo['is_vpn'] );
+            $info['is_vpn'] = ! empty( $geo['is_vpn'] );
         }
 
         wp_send_json_success( $info );
